@@ -23,3 +23,57 @@ index 6439f904..f7003252 100644
  
 -- 
 2.43.0
+
+From 9c9a8c048923fd652fa98451f3b08e8eb6fec673 Mon Sep 17 00:00:00 2001
+From: Benjamin Schimke <benjamin.schimke@canonical.com>
+Date: Tue, 1 Dec 2026 15:40:30 +0100
+Subject: [PATCH] fips: suppress deprecated-declarations for libstdc++-12
+
+---
+ WORKSPACE                                     |  1 +
+ ...ps-libstdcxx-deprecated-declarations.patch | 22 +++++++++++++++++++
+ 2 files changed, 23 insertions(+)
+ create mode 100644 patches/0007-fips-libstdcxx-deprecated-declarations.patch
+
+diff --git a/WORKSPACE b/WORKSPACE
+index ec76a38..c5f1323 100644
+--- a/WORKSPACE
++++ b/WORKSPACE
+@@ -43,6 +43,7 @@ git_repository(
+         "@//patches:0004-thread_local-reset-slot-in-worker-threads-first.patch",
+         "@//patches:0005-http-header-expose-attribute.patch",
+         "@//patches:0006-test-integration-Defer-fake-upstream-read-enable-un.patch",
++        "@//patches:0007-fips-libstdcxx-deprecated-declarations.patch",
+     ],
+     # // clang-format off: Envoy's format check: Only repository_locations.bzl may contains URL references
+     remote = "https://github.com/envoyproxy/envoy.git",
+diff --git a/patches/0007-fips-libstdcxx-deprecated-declarations.patch b/patches/0007-fips-libstdcxx-deprecated-declarations.patch
+new file mode 100644
+index 0000000..27f6072
+--- /dev/null
++++ b/patches/0007-fips-libstdcxx-deprecated-declarations.patch
+@@ -0,0 +1,22 @@
++diff --git a/bazel/external/fips_build.bzl b/bazel/external/fips_build.bzl
++index f6bd22a..5caca9e 100644
++--- a/bazel/external/fips_build.bzl
+++++ b/bazel/external/fips_build.bzl
++@@ -11,7 +11,7 @@ if [[ "%s" == "libc++" ]]; then
++     export CXXFLAGS="-stdlib=libc++"
++     export LDFLAGS="-stdlib=libc++ -lc++ -lc++abi -lm -pthread"
++ else
++-    export CXXFLAGS=""
+++    export CXXFLAGS="-Wno-deprecated-declarations"
++     export LDFLAGS="-lstdc++ -lm -pthread"
++ fi
++ 
++@@ -63,7 +63,7 @@ if [[ "%s" == "libc++" ]]; then
++     export CXXFLAGS="-stdlib=libc++"
++     export LDFLAGS="-stdlib=libc++ -lc++ -lc++abi -lm -pthread"
++ else
++-    export CXXFLAGS=""
+++    export CXXFLAGS="-Wno-deprecated-declarations"
++     export LDFLAGS="-lstdc++ -lm -pthread"
++ fi
++ cd $$SRC_DIR
+-- 
+2.43.0

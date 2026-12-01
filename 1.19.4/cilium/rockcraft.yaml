@@ -103,6 +103,9 @@ parts:
       export PKG_BUILD=1
       export DESTDIR=$CRAFT_PART_INSTALL
       export EMAIL=root@localhost
+      # Switch BoringSSL to FIPS mode and align its C++ stdlib with //bazel/toolchains
+      # (clang.bazelrc enables libc++, which breaks linking against static libstdc++).
+      export BAZEL_BUILD_OPTS="--define boringssl=fips --config=libstdc++"
       # cilium/proxy v1.36 derives the LLVM prefix via `llvm-config --prefix`
       # (v1.34 hardcoded /usr/lib/llvm-17). The llvm-18 apt package installs the
       # unversioned llvm-config under /usr/lib/llvm-18/bin, so put it on PATH.
@@ -130,6 +133,9 @@ parts:
       git rev-parse HEAD >SOURCE_VERSION
       make bazel-bin/cilium-envoy
       make install
+      # Fail the build if cilium-envoy wasn't linked against BoringSSL-FIPS.
+      version_out="$($CRAFT_PART_INSTALL/usr/bin/cilium-envoy --version)"
+      echo "$version_out" | grep -F BoringSSL-FIPS
       rm -rf /root/.cache/bazel
 
   builder-img-deps:
