@@ -81,6 +81,7 @@ parts:
       - libc6-dev
       - gcc
       - binutils
+      - llvm-17
       - clang-17
       - clang-tools-17
       - lldb-17
@@ -92,6 +93,8 @@ parts:
       export PKG_BUILD=1
       export DESTDIR=$CRAFT_PART_INSTALL
       export EMAIL=root@localhost
+      # Build Envoy against BoringSSL's FIPS module (cilium/proxy appends its own flags via +=).
+      export BAZEL_BUILD_OPTS="--define boringssl=fips"
       git am --ignore-whitespace $CRAFT_PROJECT_DIR/envoy-fixes.patch
 
       # cilium/proxy v1.34's go.mod requires Go >= 1.25.0. FIPS Go pins
@@ -104,9 +107,16 @@ parts:
       mkdir -p $CRAFT_PART_INSTALL/usr/lib/
       cp proxylib/libcilium.so $CRAFT_PART_INSTALL/usr/lib/
       cp proxylib/libcilium.so /usr/lib/
+      # Envoy's BoringSSL FIPS genrule resets PATH to /usr/bin:/bin:/opt/llvm/bin
+      # and invokes unversioned clang/clang++. Keep them off /usr/bin so bpftool stays unaffected.
+      mkdir -p /opt/llvm/bin
+      ln -sf /usr/bin/clang-17 /opt/llvm/bin/clang
+      ln -sf /usr/bin/clang++-17 /opt/llvm/bin/clang++
       git rev-parse HEAD >SOURCE_VERSION
       make bazel-bin/cilium-envoy
       make install
+      # Fail the build unless the installed Envoy binary reports BoringSSL-FIPS.
+      $CRAFT_PART_INSTALL/usr/bin/cilium-envoy --version | grep BoringSSL-FIPS
       rm -rf /root/.cache/bazel
 
   builder-img-deps:
