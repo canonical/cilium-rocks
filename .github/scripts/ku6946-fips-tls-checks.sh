@@ -21,8 +21,7 @@ else
 fi
 
 case "$ARCH" in
-  amd64) TRIPLET="x86_64-linux-gnu" ;;
-  arm64) TRIPLET="aarch64-linux-gnu" ;;
+  amd64|arm64) ;;
   *) usage ;;
 esac
 
@@ -319,37 +318,13 @@ run_mode_checks() {
   record_cert_load "$image_id" "$mode" "cert-rsa2560" "$rootfs" "rsa-2560"
   record_cert_load "$image_id" "$mode" "cert-ed25519" "$rootfs" "ed25519"
 
-  if [[ "$kind" == "opt1" ]]; then
-    if ! start_chroot_envoy "$rootfs" "ecdsa-p256" 1; then
-      echo "Harness error: FIPS_202205 listener failed to start for ${image_id} (${mode})" >&2
-      cat "$WORKDIR/envoy.log" >&2
-      exit 1
-    fi
-    record_probe "$image_id" "$mode" "tls13-x25519-policy" -tls1_3 -groups X25519
-    record_probe "$image_id" "$mode" "tls13-chacha20-policy" -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256
-    stop_envoy
-  fi
-
-  if [[ "$kind" == "opt2" ]]; then
-    local priv_prov sys_prov
-    priv_prov=$(chroot "$rootfs" /usr/lib/cilium-envoy/openssl/bin/openssl list -providers)
-    echo "--- ${image_id} (${mode}) private openssl providers ---"
-    echo "$priv_prov"
-    record_result "$image_id" "$mode" "providers-private" "$(summarize_providers <<<"$priv_prov")"
-
-    sys_prov=$(chroot "$rootfs" openssl list -providers)
-    echo "--- ${image_id} (${mode}) system openssl providers ---"
-    echo "$sys_prov"
-    record_result "$image_id" "$mode" "providers-system" "$(summarize_providers <<<"$sys_prov")"
-  elif [[ "$kind" == "opt2b" ]]; then
+  if [[ "$kind" == "sysossl" ]]; then
     local sys_prov
     sys_prov=$(chroot "$rootfs" openssl list -providers)
     echo "--- ${image_id} (${mode}) system openssl providers ---"
     echo "$sys_prov"
     record_result "$image_id" "$mode" "providers-system" "$(summarize_providers <<<"$sys_prov")"
-  fi
 
-  if [[ "$kind" == "opt2" || "$kind" == "opt2b" ]]; then
     local agent_out agent_rc first_line
     set +e
     agent_out=$(chroot "$rootfs" env GOFIPS=1 /usr/bin/cilium-agent --version 2>&1)
@@ -374,32 +349,6 @@ export_image_rootfs() {
   cid=$(docker create "$image_ref" /bin/true)
   docker export "$cid" | tar -xf - -C "$rootfs"
   docker rm -f "$cid" >/dev/null
-}
-
-run_opt2b_apt() {
-  local cid="$1"
-  docker rm -f "$cid" >/dev/null 2>&1 || true
-  docker run --name "$cid" ubuntu:26.04 bash -ec \
-    'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssl libatomic1'
-}
-
-build_opt2b_rootfs() {
-  local opt2_stage="$1"
-  local rootfs="$2"
-  echo "Preparing ubuntu:26.04 rootfs for Option 2B..."
-  retry_cmd 3 docker pull -q ubuntu:26.04 >/dev/null
-
-  local cid="ku6946-opt2b-$$"
-  # Retry package installation across transient archive mirror errors.
-  retry_cmd 3 run_opt2b_apt "$cid"
-  mkdir -p "$rootfs"
-  docker export "$cid" | tar -xf - -C "$rootfs"
-  docker rm -f "$cid" >/dev/null
-
-  cp -a "$opt2_stage/cilium-envoy" "$rootfs/usr/bin/cilium-envoy"
-  cp -a "$opt2_stage/cilium-agent" "$rootfs/usr/bin/cilium-agent"
-  mkdir -p "$rootfs/usr/lib/${TRIPLET}/ossl-modules"
-  cp -a "$opt2_stage/fips.so" "$rootfs/usr/lib/${TRIPLET}/ossl-modules/fips.so"
 }
 
 mount_base_chroot() {
@@ -437,18 +386,7 @@ append_image_summary() {
       "cert-rsa2560:Cert load RSA-2560"
       "cert-ed25519:Cert load Ed25519"
     )
-    if [[ "$kind" == "opt1" ]]; then
-      cases+=(
-        "tls13-x25519-policy:TLS1.3 X25519 only (FIPS_202205)"
-        "tls13-chacha20-policy:TLS1.3 ChaCha20 only (FIPS_202205)"
-      )
-    elif [[ "$kind" == "opt2" ]]; then
-      cases+=(
-        "providers-private:Private OpenSSL providers"
-        "providers-system:System OpenSSL providers"
-        "gofips-agent:GOFIPS=1 cilium-agent --version"
-      )
-    elif [[ "$kind" == "opt2b" ]]; then
+    if [[ "$kind" == "sysossl" ]]; then
       cases+=(
         "providers-system:System OpenSSL providers"
         "gofips-agent:GOFIPS=1 cilium-agent --version"
@@ -519,9 +457,6 @@ FAKE_PROCSYS="$WORKDIR/fake-procsys"
 mkdir -p "$FAKE_PROCSYS/crypto"
 printf '1\n' >"$FAKE_PROCSYS/crypto/fips_enabled"
 
-OPT2_STAGE="$WORKDIR/opt2-stage"
-mkdir -p "$OPT2_STAGE"
-
 {
   echo "## KU-6946 Envoy TLS/FIPS Checks (${ARCH})"
   echo ""
@@ -532,11 +467,8 @@ mkdir -p "$OPT2_STAGE"
 
 IMAGES=(
   "baseline-1.19.4-ck1|baseline|ghcr.io/canonical/cilium:1.19.4-ck1"
-  "opt1-1.17.9|opt1|ghcr.io/canonical/cilium:784cdabf4f64dfb8ce0cc483520ae4ac268f6d8da8ce74ee31e9b5baf722751b-${ARCH}"
-  "opt1-1.18.4|opt1|ghcr.io/canonical/cilium:232bc0ac0f52c7b99234b3ae6796cb39a9111eb8233a002d52b89d0a2c4cc351-${ARCH}"
-  "opt1-1.19.4|opt1|ghcr.io/canonical/cilium:573485ab7567dfce88f48011ca87e09512c93bdfab9ad954e5a62774b8cfc736-${ARCH}"
-  "opt2-1.20.5|opt2|ghcr.io/canonical/cilium:8b2fda05c432e6e0494ae38993ac24560798c1539f74d7511efe9cdc90eb576b-${ARCH}"
-  "opt2b-ubuntu26.04|opt2b|ubuntu:26.04 + 1.20.5 cilium-envoy/cilium-agent/fips.so"
+  "sysossl-1.20.5|sysossl|ghcr.io/canonical/cilium:1340348fa1a8fa314eb818c4e02e670820241f41b65d1d162bd3678feb07a790-${ARCH}"
+  "fork-1.19.4|sysossl|ghcr.io/canonical/cilium:bc67a0403a50d2f467927e1787b49d9a79f6e6c95c4ca643d9fd445fd001918b-${ARCH}"
 )
 
 for spec in "${IMAGES[@]}"; do
@@ -544,18 +476,7 @@ for spec in "${IMAGES[@]}"; do
   echo "::group::${ARCH} ${image_id}"
   ACTIVE_ROOTFS="$WORKDIR/rootfs-${image_id}"
 
-  if [[ "$kind" == "opt2b" ]]; then
-    build_opt2b_rootfs "$OPT2_STAGE" "$ACTIVE_ROOTFS"
-  else
-    export_image_rootfs "$image_ref" "$ACTIVE_ROOTFS"
-  fi
-
-  if [[ "$kind" == "opt2" ]]; then
-    cp -a "$ACTIVE_ROOTFS/usr/bin/cilium-envoy" "$OPT2_STAGE/cilium-envoy"
-    cp -a "$ACTIVE_ROOTFS/usr/bin/cilium-agent" "$OPT2_STAGE/cilium-agent"
-    cp -a "$ACTIVE_ROOTFS/usr/lib/${TRIPLET}/ossl-modules/fips.so" "$OPT2_STAGE/fips.so"
-  fi
-
+  export_image_rootfs "$image_ref" "$ACTIVE_ROOTFS"
   mount_base_chroot "$ACTIVE_ROOTFS"
 
   envoy_ver=$(chroot "$ACTIVE_ROOTFS" /usr/bin/cilium-envoy --version | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')
@@ -575,9 +496,7 @@ for spec in "${IMAGES[@]}"; do
   rm -rf "$ACTIVE_ROOTFS"
   ACTIVE_ROOTFS=""
 
-  if [[ "$kind" != "opt2b" ]]; then
-    docker rmi "$image_ref" >/dev/null 2>&1 || true
-  fi
+  docker rmi "$image_ref" >/dev/null 2>&1 || true
 
   append_image_summary "$image_id" "$image_ref" "$kind" "$envoy_ver"
   echo "::endgroup::"
