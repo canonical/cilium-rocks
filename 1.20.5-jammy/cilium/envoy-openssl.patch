@@ -1,13 +1,15 @@
-From 167974abcd43115ad5dbfc320440c680f90dc18f Mon Sep 17 00:00:00 2001
+From 76d6b4f3f8f6b58d336feca5ca545a6aa91a2c7d Mon Sep 17 00:00:00 2001
 From: Canonical <containers@canonical.com>
-Date: Wed, 2 Dec 2026 19:54:14 +0100
+Date: Wed, 2 Dec 2026 20:45:26 +0100
 Subject: [PATCH] bazel: build Envoy compat/openssl against system OpenSSL 3.0
+ and libc++
 
 ---
  WORKSPACE                                     |   5 +
- bazel/system_openssl.bzl                      |  63 ++++++
- .../0009-openssl-compat-system-openssl.patch  | 199 ++++++++++++++++++
- 3 files changed, 267 insertions(+)
+ bazel/system_openssl.bzl                      |  63 +++++++
+ bazel/toolchains/BUILD                        |  22 +--
+ .../0009-openssl-compat-system-openssl.patch  | 178 ++++++++++++++++++
+ 4 files changed, 255 insertions(+), 13 deletions(-)
  create mode 100644 bazel/system_openssl.bzl
  create mode 100644 patches/0009-openssl-compat-system-openssl.patch
 
@@ -103,12 +105,75 @@ index 0000000..0ef6398
 +    implementation = _system_openssl_repo_impl,
 +    local = True,
 +)
+diff --git a/bazel/toolchains/BUILD b/bazel/toolchains/BUILD
+index 2aa0b67..652fb2b 100644
+--- a/bazel/toolchains/BUILD
++++ b/bazel/toolchains/BUILD
+@@ -70,7 +70,7 @@ cc_toolchain_config(
+         "/usr/aarch64-linux-gnu/include",
+         "/usr/include",
+     ],
+-    cxx_flags = ["-std=c++0x"],
++    cxx_flags = ["-std=c++0x", "-stdlib=libc++"],
+     dbg_compile_flags = ["-g"],
+     # Cross-compilation flags exported as environment variables for foreign_cc
+     # rules (e.g. liburing's configure_make). This ensures foreign build systems
+@@ -90,9 +90,11 @@ cc_toolchain_config(
+         "-Wl,-no-as-needed",
+         "-Wl,-z,relro,-z,now",
+         "-lm",
++        "-L/usr/lib/llvm-18/lib",
+     ],
+     link_libs = [
+-        "-l:libstdc++.a",
++        "-l:libc++.a",
++        "-l:libc++abi.a",
+         "-latomic",
+     ],
+     opt_compile_flags = [
+@@ -184,11 +186,7 @@ cc_toolchain_config(
+         "/usr/x86_64-linux-gnu/include",
+         "/usr/include",
+     ],
+-    cxx_flags = ["-std=c++0x"] + select({
+-        "@envoy//bazel:msan_build": ["-stdlib=libc++"],
+-        "@envoy//bazel:tsan_build": ["-stdlib=libc++"],
+-        "//conditions:default": [],
+-    }),
++    cxx_flags = ["-std=c++0x", "-stdlib=libc++"],
+     dbg_compile_flags = ["-g"],
+     host_system_name = "local",
+     link_flags = [
+@@ -197,11 +195,8 @@ cc_toolchain_config(
+         "-Wl,-no-as-needed",
+         "-Wl,-z,relro,-z,now",
+         "-lm",
+-    ] + select({
+-        "@envoy//bazel:msan_build": ["-L/usr/lib/llvm-18/lib"],
+-        "@envoy//bazel:tsan_build": ["-L/usr/lib/llvm-18/lib"],
+-        "//conditions:default": [],
+-    }),
++        "-L/usr/lib/llvm-18/lib",
++    ],
+     # Envoy supplies instrumented libc++ for MSAN and TSAN targets.
+     # Non-instrumented Bazel exec tools use the system libc++ runtime below.
+     link_libs = select({
+@@ -222,7 +217,8 @@ cc_toolchain_config(
+             "-latomic",
+         ],
+         "//conditions:default": [
+-            "-l:libstdc++.a",
++            "-l:libc++.a",
++            "-l:libc++abi.a",
+             "-latomic",
+         ],
+     }),
 diff --git a/patches/0009-openssl-compat-system-openssl.patch b/patches/0009-openssl-compat-system-openssl.patch
 new file mode 100644
-index 0000000..be3532b
+index 0000000..24af2d7
 --- /dev/null
 +++ b/patches/0009-openssl-compat-system-openssl.patch
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,178 @@
 +diff --git a/bazel/repo.bzl b/bazel/repo.bzl
 +index 8623f434..9b5bef3d 100644
 +--- a/bazel/repo.bzl
@@ -242,40 +307,19 @@ index 0000000..be3532b
 +             --prefix ossl 2>&1
 + 
 +diff --git a/compat/openssl/prefixer/BUILD b/compat/openssl/prefixer/BUILD
-+index 099c23c4..acf6648f 100644
++index 099c23c4..8c42e36a 100644
 +--- a/compat/openssl/prefixer/BUILD
 ++++ b/compat/openssl/prefixer/BUILD
-+@@ -20,18 +20,24 @@ cc_binary(
++@@ -20,9 +20,6 @@ cc_binary(
 +         "-isystem external/llvm_toolchain_llvm/include",
 +         # Use libstdc++ for ABI compatibility with libclang-cpp
 +         "-stdlib=libstdc++",
 +-        # Add libstdc++ include path from sysroot
 +-        "-isystem external/sysroot_linux_amd64/usr/include/c++/13",
 +-        "-isystem external/sysroot_linux_amd64/usr/include/x86_64-linux-gnu/c++/13",
-+-    ],
-++    ] + select({
-++        "@platforms//cpu:aarch64": [
-++            "-isystem external/sysroot_linux_arm64/usr/include/c++/13",
-++            "-isystem external/sysroot_linux_arm64/usr/include/aarch64-linux-gnu/c++/13",
-++        ],
-++        "//conditions:default": [
-++            "-isystem external/sysroot_linux_amd64/usr/include/c++/13",
-++            "-isystem external/sysroot_linux_amd64/usr/include/x86_64-linux-gnu/c++/13",
-++        ],
-++    }),
++     ],
 +     linkopts = [
 +         "$(location " + LIBCLANG_CPP + ")",
-+     ] + (["$(location " + LIBLLVM + ")"] if LIBLLVM else []) + [
-+         "-Wl,-rpath,$$ORIGIN/../lib",
-+         # Use libstdc++ for ABI compatibility with libclang-cpp
-+         "-stdlib=libstdc++",
-+-        # Explicitly link libstdc++ runtime (needed since toolchain defaults to libc++)
-+-        "-lstdc++",
-++        # Link libstdc++ statically so prefixer runs on hosts with older libstdc++.so.6
-++        "-l:libstdc++.a",
-+     ],
-+     visibility = ["//visibility:public"],
-+     deps = [":llvm_headers"],
 +diff --git a/compat/openssl/prefixer/prefixer.cpp b/compat/openssl/prefixer/prefixer.cpp
 +index 126dbffc..13e8a64b 100644
 +--- a/compat/openssl/prefixer/prefixer.cpp
