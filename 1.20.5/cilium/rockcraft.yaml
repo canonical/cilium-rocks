@@ -107,8 +107,8 @@ parts:
       # llvm-config is present there, so llvm-18 is required here.
       - llvm-18
       # Envoy's `--config=openssl` builds `compat/openssl/prefixer` against
-      # LLVM/Clang headers and links libclang-cpp.so.18.1 + libLLVM.so.18.1.
-      - llvm-18-dev
+      # LLVM/Clang headers and links libclang-cpp.so.18.1 + libLLVM.so.18.1
+      # (llvm-18-dev is unpacked in override-build, see below).
       - libclang-18-dev
       - libclang-cpp18-dev
       - lldb-18
@@ -120,6 +120,11 @@ parts:
       export PKG_BUILD=1
       export DESTDIR=$CRAFT_PART_INSTALL
       export EMAIL=root@localhost
+      # apt.llvm.org's arm64 libllvm18 Breaks its own llvm-18-dev (<< 1:18.1.8-8),
+      # so unpack the headers without dpkg's dependency check.
+      apt-get download llvm-18-dev
+      dpkg -x llvm-18-dev_*.deb /
+      rm llvm-18-dev_*.deb
       # Build Envoy against its upstream OpenSSL compatibility layer instead of BoringSSL.
       export BAZEL_BUILD_OPTS="--config=openssl --@envoy//bazel/foreign_cc:parallel_builds=True"
       # cilium/proxy pins the toolchain to /usr/lib/llvm-18 and its generated
