@@ -282,6 +282,19 @@ record_result() {
   echo "RESULT|${ARCH}|${image_id}|${mode}|${case_id}|${val}"
 }
 
+record_probe() {
+  local image_id="$1" mode="$2" case_id="$3" val
+  shift 3
+  val=$(probe_sclient "$@")
+  record_result "$image_id" "$mode" "$case_id" "$val"
+}
+
+record_cert_load() {
+  local image_id="$1" mode="$2" case_id="$3" rootfs="$4" cert_name="$5" val
+  val=$(check_cert_load "$rootfs" "$cert_name")
+  record_result "$image_id" "$mode" "$case_id" "$val"
+}
+
 run_mode_checks() {
   local image_id="$1"
   local kind="$2"
@@ -294,17 +307,17 @@ run_mode_checks() {
     exit 1
   fi
 
-  record_result "$image_id" "$mode" "tls13-x25519" "$(probe_sclient -tls1_3 -groups X25519)"
-  record_result "$image_id" "$mode" "tls13-p256" "$(probe_sclient -tls1_3 -groups P-256)"
-  record_result "$image_id" "$mode" "tls13-chacha20" "$(probe_sclient -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256)"
-  record_result "$image_id" "$mode" "tls13-aes128gcm" "$(probe_sclient -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256)"
-  record_result "$image_id" "$mode" "tls12-chacha20" "$(probe_sclient -tls1_2 -cipher ECDHE-ECDSA-CHACHA20-POLY1305)"
-  record_result "$image_id" "$mode" "tls12-aes128gcm" "$(probe_sclient -tls1_2 -cipher ECDHE-ECDSA-AES128-GCM-SHA256)"
+  record_probe "$image_id" "$mode" "tls13-x25519" -tls1_3 -groups X25519
+  record_probe "$image_id" "$mode" "tls13-p256" -tls1_3 -groups P-256
+  record_probe "$image_id" "$mode" "tls13-chacha20" -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256
+  record_probe "$image_id" "$mode" "tls13-aes128gcm" -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256
+  record_probe "$image_id" "$mode" "tls12-chacha20" -tls1_2 -cipher ECDHE-ECDSA-CHACHA20-POLY1305
+  record_probe "$image_id" "$mode" "tls12-aes128gcm" -tls1_2 -cipher ECDHE-ECDSA-AES128-GCM-SHA256
   stop_envoy
 
-  record_result "$image_id" "$mode" "cert-rsa2048" "$(check_cert_load "$rootfs" "rsa-2048")"
-  record_result "$image_id" "$mode" "cert-rsa2560" "$(check_cert_load "$rootfs" "rsa-2560")"
-  record_result "$image_id" "$mode" "cert-ed25519" "$(check_cert_load "$rootfs" "ed25519")"
+  record_cert_load "$image_id" "$mode" "cert-rsa2048" "$rootfs" "rsa-2048"
+  record_cert_load "$image_id" "$mode" "cert-rsa2560" "$rootfs" "rsa-2560"
+  record_cert_load "$image_id" "$mode" "cert-ed25519" "$rootfs" "ed25519"
 
   if [[ "$kind" == "opt1" ]]; then
     if ! start_chroot_envoy "$rootfs" "ecdsa-p256" 1; then
@@ -312,8 +325,8 @@ run_mode_checks() {
       cat "$WORKDIR/envoy.log" >&2
       exit 1
     fi
-    record_result "$image_id" "$mode" "tls13-x25519-policy" "$(probe_sclient -tls1_3 -groups X25519)"
-    record_result "$image_id" "$mode" "tls13-chacha20-policy" "$(probe_sclient -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256)"
+    record_probe "$image_id" "$mode" "tls13-x25519-policy" -tls1_3 -groups X25519
+    record_probe "$image_id" "$mode" "tls13-chacha20-policy" -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256
     stop_envoy
   fi
 
@@ -363,6 +376,13 @@ export_image_rootfs() {
   docker rm -f "$cid" >/dev/null
 }
 
+run_opt2b_apt() {
+  local cid="$1"
+  docker rm -f "$cid" >/dev/null 2>&1 || true
+  docker run --name "$cid" ubuntu:26.04 bash -ec \
+    'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssl libatomic1'
+}
+
 build_opt2b_rootfs() {
   local opt2_stage="$1"
   local rootfs="$2"
@@ -370,10 +390,8 @@ build_opt2b_rootfs() {
   retry_cmd 3 docker pull -q ubuntu:26.04 >/dev/null
 
   local cid="ku6946-opt2b-$$"
-  docker rm -f "$cid" >/dev/null 2>&1 || true
   # Retry package installation across transient archive mirror errors.
-  retry_cmd 3 docker run --name "$cid" ubuntu:26.04 bash -ec \
-    'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssl libatomic1'
+  retry_cmd 3 run_opt2b_apt "$cid"
   mkdir -p "$rootfs"
   docker export "$cid" | tar -xf - -C "$rootfs"
   docker rm -f "$cid" >/dev/null
@@ -467,12 +485,13 @@ run_local_smoke() {
     sleep 0.1
   done
 
-  echo "Smoke X25519: $(probe_sclient -tls1_3 -groups X25519)"
-  echo "Smoke P-256: $(probe_sclient -tls1_3 -groups P-256)"
-  echo "Smoke ChaCha20: $(probe_sclient -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256)"
-  echo "Smoke AES128: $(probe_sclient -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256)"
-  echo "Smoke TLS1.2 ChaCha20: $(probe_sclient -tls1_2 -cipher ECDHE-ECDSA-CHACHA20-POLY1305)"
-  echo "Smoke TLS1.2 AES128: $(probe_sclient -tls1_2 -cipher ECDHE-ECDSA-AES128-GCM-SHA256)"
+  local res
+  res=$(probe_sclient -tls1_3 -groups X25519); echo "Smoke X25519: $res"
+  res=$(probe_sclient -tls1_3 -groups P-256); echo "Smoke P-256: $res"
+  res=$(probe_sclient -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256); echo "Smoke ChaCha20: $res"
+  res=$(probe_sclient -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256); echo "Smoke AES128: $res"
+  res=$(probe_sclient -tls1_2 -cipher ECDHE-ECDSA-CHACHA20-POLY1305); echo "Smoke TLS1.2 ChaCha20: $res"
+  res=$(probe_sclient -tls1_2 -cipher ECDHE-ECDSA-AES128-GCM-SHA256); echo "Smoke TLS1.2 AES128: $res"
   stop_envoy
 }
 
@@ -539,7 +558,7 @@ for spec in "${IMAGES[@]}"; do
 
   mount_base_chroot "$ACTIVE_ROOTFS"
 
-  envoy_ver=$(chroot "$ACTIVE_ROOTFS" /usr/bin/cilium-envoy --version | tr -s ' ' | sed 's/^ //; s/ $//')
+  envoy_ver=$(chroot "$ACTIVE_ROOTFS" /usr/bin/cilium-envoy --version | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')
   echo "Envoy version: ${envoy_ver}"
   record_result "$image_id" "meta" "envoy-version" "$envoy_ver"
 
