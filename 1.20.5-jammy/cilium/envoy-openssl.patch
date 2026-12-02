@@ -1,0 +1,357 @@
+From 76d6b4f3f8f6b58d336feca5ca545a6aa91a2c7d Mon Sep 17 00:00:00 2001
+From: Canonical <containers@canonical.com>
+Date: Wed, 2 Dec 2026 20:45:26 +0100
+Subject: [PATCH] bazel: build Envoy compat/openssl against system OpenSSL 3.0
+ and libc++
+
+---
+ WORKSPACE                                     |   5 +
+ bazel/system_openssl.bzl                      |  63 +++++++
+ bazel/toolchains/BUILD                        |  22 +--
+ .../0009-openssl-compat-system-openssl.patch  | 178 ++++++++++++++++++
+ 4 files changed, 255 insertions(+), 13 deletions(-)
+ create mode 100644 bazel/system_openssl.bzl
+ create mode 100644 patches/0009-openssl-compat-system-openssl.patch
+
+diff --git a/WORKSPACE b/WORKSPACE
+index 9fe0b15..407f8f9 100644
+--- a/WORKSPACE
++++ b/WORKSPACE
+@@ -48,6 +48,7 @@ git_repository(
+         "@//patches:0006-config-add-grpc-mux-stream-event-callback.patch",
+         "@//patches:0007-network-Allow-write-filters-to-consume-data-after-e.patch",
+         "@//patches:0008-tcp_proxy-Allow-filters-to-wait-for-upstream-close.patch",
++        "@//patches:0009-openssl-compat-system-openssl.patch",
+     ],
+     # // clang-format off: Envoy's format check: Only repository_locations.bzl may contains URL references
+     remote = "https://github.com/envoyproxy/envoy.git",
+@@ -71,6 +72,10 @@ load("@envoy//bazel:api_repositories.bzl", "envoy_api_dependencies")
+ 
+ envoy_api_dependencies()
+ 
++load("//bazel:system_openssl.bzl", "system_openssl_repository")
++
++system_openssl_repository(name = "openssl")
++
+ load("@envoy//bazel:repositories.bzl", "envoy_dependencies")
+ 
+ envoy_dependencies()
+diff --git a/bazel/system_openssl.bzl b/bazel/system_openssl.bzl
+new file mode 100644
+index 0000000..0ef6398
+--- /dev/null
++++ b/bazel/system_openssl.bzl
+@@ -0,0 +1,63 @@
++def _system_openssl_repo_impl(repository_ctx):
++    arch_res = repository_ctx.execute(["dpkg-architecture", "-qDEB_HOST_MULTIARCH"])
++    if arch_res.return_code != 0:
++        fail("dpkg-architecture failed: " + arch_res.stderr)
++    triplet = arch_res.stdout.strip()
++
++    # Merge common and multiarch headers so prefixer sees a flat openssl/ include tree.
++    copy_res = repository_ctx.execute([
++        "bash",
++        "-ec",
++        "mkdir -p raw_include/openssl lib && " +
++        "cp -L /usr/include/openssl/*.h raw_include/openssl/ && " +
++        "cp -L /usr/include/" + triplet + "/openssl/*.h raw_include/openssl/ && " +
++        "cp -L /usr/lib/" + triplet + "/libcrypto.so.3 lib/libcrypto.so.3 && " +
++        "cp -L /usr/lib/" + triplet + "/libssl.so.3 lib/libssl.so.3",
++    ])
++    if copy_res.return_code != 0:
++        fail("copying system OpenSSL headers/libs failed: " + copy_res.stderr)
++
++    repository_ctx.file("defs.bzl", """\
++def _tree_dir_impl(ctx):
++    out = ctx.actions.declare_directory(ctx.label.name)
++    cmds = ["mkdir -p \\"%s/openssl\\"" % out.path]
++    for f in ctx.files.srcs:
++        cmds.append("cp \\"%s\\" \\"%s/openssl/%s\\"" % (f.path, out.path, f.basename))
++    ctx.actions.run_shell(
++        inputs = ctx.files.srcs,
++        outputs = [out],
++        command = " && ".join(cmds),
++    )
++    return [DefaultInfo(files = depset([out]))]
++
++tree_dir = rule(
++    implementation = _tree_dir_impl,
++    attrs = {"srcs": attr.label_list(allow_files = True)},
++)
++""")
++
++    repository_ctx.file("BUILD.bazel", """\
++load(":defs.bzl", "tree_dir")
++
++licenses(["notice"])
++
++tree_dir(
++    name = "include",
++    srcs = glob(["raw_include/openssl/*.h"]),
++    visibility = ["//visibility:public"],
++)
++
++filegroup(
++    name = "libs",
++    srcs = [
++        "lib/libcrypto.so.3",
++        "lib/libssl.so.3",
++    ],
++    visibility = ["//visibility:public"],
++)
++""")
++
++system_openssl_repository = repository_rule(
++    implementation = _system_openssl_repo_impl,
++    local = True,
++)
+diff --git a/bazel/toolchains/BUILD b/bazel/toolchains/BUILD
+index 2aa0b67..652fb2b 100644
+--- a/bazel/toolchains/BUILD
++++ b/bazel/toolchains/BUILD
+@@ -70,7 +70,7 @@ cc_toolchain_config(
+         "/usr/aarch64-linux-gnu/include",
+         "/usr/include",
+     ],
+-    cxx_flags = ["-std=c++0x"],
++    cxx_flags = ["-std=c++0x", "-stdlib=libc++"],
+     dbg_compile_flags = ["-g"],
+     # Cross-compilation flags exported as environment variables for foreign_cc
+     # rules (e.g. liburing's configure_make). This ensures foreign build systems
+@@ -90,9 +90,11 @@ cc_toolchain_config(
+         "-Wl,-no-as-needed",
+         "-Wl,-z,relro,-z,now",
+         "-lm",
++        "-L/usr/lib/llvm-18/lib",
+     ],
+     link_libs = [
+-        "-l:libstdc++.a",
++        "-l:libc++.a",
++        "-l:libc++abi.a",
+         "-latomic",
+     ],
+     opt_compile_flags = [
+@@ -184,11 +186,7 @@ cc_toolchain_config(
+         "/usr/x86_64-linux-gnu/include",
+         "/usr/include",
+     ],
+-    cxx_flags = ["-std=c++0x"] + select({
+-        "@envoy//bazel:msan_build": ["-stdlib=libc++"],
+-        "@envoy//bazel:tsan_build": ["-stdlib=libc++"],
+-        "//conditions:default": [],
+-    }),
++    cxx_flags = ["-std=c++0x", "-stdlib=libc++"],
+     dbg_compile_flags = ["-g"],
+     host_system_name = "local",
+     link_flags = [
+@@ -197,11 +195,8 @@ cc_toolchain_config(
+         "-Wl,-no-as-needed",
+         "-Wl,-z,relro,-z,now",
+         "-lm",
+-    ] + select({
+-        "@envoy//bazel:msan_build": ["-L/usr/lib/llvm-18/lib"],
+-        "@envoy//bazel:tsan_build": ["-L/usr/lib/llvm-18/lib"],
+-        "//conditions:default": [],
+-    }),
++        "-L/usr/lib/llvm-18/lib",
++    ],
+     # Envoy supplies instrumented libc++ for MSAN and TSAN targets.
+     # Non-instrumented Bazel exec tools use the system libc++ runtime below.
+     link_libs = select({
+@@ -222,7 +217,8 @@ cc_toolchain_config(
+             "-latomic",
+         ],
+         "//conditions:default": [
+-            "-l:libstdc++.a",
++            "-l:libc++.a",
++            "-l:libc++abi.a",
+             "-latomic",
+         ],
+     }),
+diff --git a/patches/0009-openssl-compat-system-openssl.patch b/patches/0009-openssl-compat-system-openssl.patch
+new file mode 100644
+index 0000000..24af2d7
+--- /dev/null
++++ b/patches/0009-openssl-compat-system-openssl.patch
+@@ -0,0 +1,178 @@
++diff --git a/bazel/repo.bzl b/bazel/repo.bzl
++index 8623f434..9b5bef3d 100644
++--- a/bazel/repo.bzl
+++++ b/bazel/repo.bzl
++@@ -119,6 +119,14 @@ def _envoy_repo_impl(repository_ctx):
++             if entries.return_code == 0 and "libclang-cpp.so" in entries.stdout:
++                 llvm_lib_dir = directory
++                 break
+++    llvm_libllvm_name = ""
+++    if llvm_path and llvm_version_local:
+++        major = llvm_version_local.split(".")[0]
+++        major_minor = ".".join(llvm_version_local.split(".")[:2])
+++        for candidate in ["libLLVM.so." + major_minor, "libLLVM-" + major + ".so.1"]:
+++            if repository_ctx.path(llvm_path + "/" + llvm_lib_dir + "/" + candidate).exists:
+++                llvm_libllvm_name = candidate
+++                break
++ 
++     # By default, even when local toolchain is used, we still use the hermetic
++     # sysroot, when it's undesirable, you can set this environment variable to True
++@@ -143,9 +151,10 @@ def _envoy_repo_impl(repository_ctx):
++ LLVM_PATH = '%s'
++ LLVM_VERSION_LOCAL = '%s'
++ LLVM_LIB_DIR = '%s'
+++LLVM_LIBLLVM_NAME = '%s'
++ USE_LOCAL_SYSROOT = %s
++ USE_LIBSTDCPP = %s
++-""" % (llvm_path, llvm_version_local, llvm_lib_dir, local_sysroot, use_libstdcpp))
+++""" % (llvm_path, llvm_version_local, llvm_lib_dir, llvm_libllvm_name, local_sysroot, use_libstdcpp))
++     repository_ctx.file("version.bzl", "VERSION = '%s'\nAPI_VERSION = '%s'" % (version, api_version))
++     repository_ctx.file("path.bzl", "PATH = '%s'" % repo_version_path.dirname)
++     repository_ctx.file("envoy_repo.py", "PATH = '%s'\nVERSION = '%s'\nAPI_VERSION = '%s'" % (repo_version_path.dirname, version, api_version))
++diff --git a/bazel/toolchains.bzl b/bazel/toolchains.bzl
++index e16e94fc..108b9fec 100644
++--- a/bazel/toolchains.bzl
+++++ b/bazel/toolchains.bzl
++@@ -1,4 +1,4 @@
++-load("@envoy_repo//:compiler.bzl", "LLVM_LIB_DIR", "LLVM_PATH", "LLVM_VERSION_LOCAL", "USE_LIBSTDCPP", "USE_LOCAL_SYSROOT")
+++load("@envoy_repo//:compiler.bzl", "LLVM_LIBLLVM_NAME", "LLVM_LIB_DIR", "LLVM_PATH", "LLVM_VERSION_LOCAL", "USE_LIBSTDCPP", "USE_LOCAL_SYSROOT")
++ load("@envoy_toolshed//repository:utils.bzl", "arch_alias")
++ load("@toolchains_llvm//toolchain:rules.bzl", "llvm_toolchain")
++ 
++@@ -12,14 +12,15 @@ LIBCLANG_CPP = "@llvm_toolchain_llvm//:" + _LLVM_LIB_PREFIX + "/libclang-cpp.so.
++ 
++ # On distro-packaged LLVM, libclang-cpp.so dynamically links against libLLVM.so
++ # (they're split). The hermetic LLVM bundles everything into libclang-cpp.so.
++-LIBLLVM = ("@llvm_toolchain_llvm//:" + _LLVM_LIB_PREFIX + "/libLLVM.so." + LLVM_MAJOR_MINOR) if LLVM_PATH else None
+++_LLVM_SO = LLVM_LIBLLVM_NAME if LLVM_LIBLLVM_NAME else ("libLLVM.so." + LLVM_MAJOR_MINOR)
+++LIBLLVM = ("@llvm_toolchain_llvm//:" + _LLVM_LIB_PREFIX + "/" + _LLVM_SO) if LLVM_PATH else None
++ 
++ _LLVM_LOCAL_BUILD = """\
++ package(default_visibility = ["//visibility:public"])
++ 
++ exports_files([
++     "{lib_dir}/libclang-cpp.so.{major_minor}",
++-    "{lib_dir}/libLLVM.so.{major_minor}",
+++    "{lib_dir}/{llvm_so}",
++     "lib/clang/{major}/include/fuzzer/FuzzedDataProvider.h",
++ ])
++ 
++@@ -58,6 +59,7 @@ def envoy_toolchains():
++             path = LLVM_PATH,
++             build_file_content = _LLVM_LOCAL_BUILD.format(
++                 lib_dir = LLVM_LIB_DIR,
+++                llvm_so = _LLVM_SO,
++                 major = LLVM_MAJOR,
++                 major_minor = LLVM_MAJOR_MINOR,
++             ),
++diff --git a/compat/openssl/BUILD b/compat/openssl/BUILD
++index ecded3f1..2252e540 100644
++--- a/compat/openssl/BUILD
+++++ b/compat/openssl/BUILD
++@@ -31,7 +31,6 @@ genrule(
++         "include/ossl/openssl/bnerr.h",
++         "include/ossl/openssl/buffer.h",
++         "include/ossl/openssl/buffererr.h",
++-        "include/ossl/openssl/byteorder.h",
++         "include/ossl/openssl/camellia.h",
++         "include/ossl/openssl/cast.h",
++         "include/ossl/openssl/cmac.h",
++@@ -67,7 +66,6 @@ genrule(
++         "include/ossl/openssl/dsaerr.h",
++         "include/ossl/openssl/dtls1.h",
++         "include/ossl/openssl/e_os2.h",
++-        "include/ossl/openssl/e_ostime.h",
++         "include/ossl/openssl/ebcdic.h",
++         "include/ossl/openssl/ec.h",
++         "include/ossl/openssl/ecdh.h",
++@@ -85,11 +83,9 @@ genrule(
++         "include/ossl/openssl/fips_names.h",
++         "include/ossl/openssl/fipskey.h",
++         "include/ossl/openssl/hmac.h",
++-        "include/ossl/openssl/hpke.h",
++         "include/ossl/openssl/http.h",
++         "include/ossl/openssl/httperr.h",
++         "include/ossl/openssl/idea.h",
++-        "include/ossl/openssl/indicator.h",
++         "include/ossl/openssl/kdf.h",
++         "include/ossl/openssl/kdferr.h",
++         "include/ossl/openssl/lhash.h",
++@@ -119,7 +115,6 @@ genrule(
++         "include/ossl/openssl/prov_ssl.h",
++         "include/ossl/openssl/proverr.h",
++         "include/ossl/openssl/provider.h",
++-        "include/ossl/openssl/quic.h",
++         "include/ossl/openssl/rand.h",
++         "include/ossl/openssl/randerr.h",
++         "include/ossl/openssl/rc2.h",
++@@ -143,7 +138,6 @@ genrule(
++         "include/ossl/openssl/store.h",
++         "include/ossl/openssl/storeerr.h",
++         "include/ossl/openssl/symhacks.h",
++-        "include/ossl/openssl/thread.h",
++         "include/ossl/openssl/tls1.h",
++         "include/ossl/openssl/trace.h",
++         "include/ossl/openssl/ts.h",
++@@ -154,7 +148,6 @@ genrule(
++         "include/ossl/openssl/uierr.h",
++         "include/ossl/openssl/whrlpool.h",
++         "include/ossl/openssl/x509.h",
++-        "include/ossl/openssl/x509_acert.h",
++         "include/ossl/openssl/x509_vfy.h",
++         "include/ossl/openssl/x509err.h",
++         "include/ossl/openssl/x509v3.h",
++@@ -184,7 +177,7 @@ genrule(
++             --src-incl "openssl/*.h" \
++             --src-skip "openssl/asn1_mac.h" \
++             --src-skip "openssl/opensslconf-*.h" \
++-            --include "$$CLANG_INCLUDE_DIR" \
+++            --resource-dir "$$(dirname "$$CLANG_INCLUDE_DIR")" \
++             --output $(RULEDIR) \
++             --prefix ossl 2>&1
++ 
++diff --git a/compat/openssl/prefixer/BUILD b/compat/openssl/prefixer/BUILD
++index 099c23c4..8c42e36a 100644
++--- a/compat/openssl/prefixer/BUILD
+++++ b/compat/openssl/prefixer/BUILD
++@@ -20,9 +20,6 @@ cc_binary(
++         "-isystem external/llvm_toolchain_llvm/include",
++         # Use libstdc++ for ABI compatibility with libclang-cpp
++         "-stdlib=libstdc++",
++-        # Add libstdc++ include path from sysroot
++-        "-isystem external/sysroot_linux_amd64/usr/include/c++/13",
++-        "-isystem external/sysroot_linux_amd64/usr/include/x86_64-linux-gnu/c++/13",
++     ],
++     linkopts = [
++         "$(location " + LIBCLANG_CPP + ")",
++diff --git a/compat/openssl/prefixer/prefixer.cpp b/compat/openssl/prefixer/prefixer.cpp
++index 126dbffc..13e8a64b 100644
++--- a/compat/openssl/prefixer/prefixer.cpp
+++++ b/compat/openssl/prefixer/prefixer.cpp
++@@ -24,6 +24,7 @@ namespace opt {
++   static std::set<std::string>    srcincl;
++   static std::set<std::string>    srcskip;
++   static std::set<std::string>    includes;
+++  static std::string              resourceDir;
++   static std::filesystem::path    output  = std::filesystem::current_path();
++   static std::string              prefix  = "ossl";
++   static bool                     verbose = false;
++@@ -407,6 +408,9 @@ class CompilationDatabase : public clang::tooling::CompilationDatabase
++           "dummy",
++           std::string("-I") + opt::incdir().string(),
++       };
+++      if (!opt::resourceDir.empty()) {
+++        cmdline.push_back(std::string("-resource-dir=") + opt::resourceDir);
+++      }
++       for (const auto &inc : opt::includes) {
++         cmdline.push_back(std::string("-I") + inc);
++       }
++@@ -642,6 +646,9 @@ int main(int argc, const char **argv) {
++     else if ((arg == "--include") && ((++i < argc) || usage(-1))) {
++       opt::includes.insert(argv[i]);
++     }
+++    else if ((arg == "--resource-dir") && ((++i < argc) || usage(-1))) {
+++      opt::resourceDir = argv[i];
+++    }
++     else if ((arg == "--prefix") && ((++i < argc) || usage(-1))) {
++       opt::prefix = argv[i];
++     }
+-- 
+2.43.0
+
