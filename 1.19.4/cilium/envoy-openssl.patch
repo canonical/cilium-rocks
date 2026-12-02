@@ -1,0 +1,245 @@
+From 5a235296e9445428e8154b3a4c81f57b583180d7 Mon Sep 17 00:00:00 2001
+From: Benjamin Schimke <benjamin.schimke@canonical.com>
+Date: Wed, 2 Dec 2026 20:04:35 +0100
+Subject: [PATCH] envoy: build against envoy-openssl release/v1.36 and system
+ OpenSSL
+
+---
+ .bazelrc                                      |  6 ++
+ WORKSPACE                                     | 15 ++++-
+ envoy.bazelrc                                 |  2 +-
+ openssl.BUILD                                 | 60 +++++++++++++++++++
+ patches/0007-openssl-system-build.patch       | 57 ++++++++++++++++++
+ ...tls-restore-server-default-min-tls12.patch | 13 ++++
+ 6 files changed, 149 insertions(+), 4 deletions(-)
+ create mode 100644 openssl.BUILD
+ create mode 100644 patches/0007-openssl-system-build.patch
+ create mode 100644 patches/0008-tls-restore-server-default-min-tls12.patch
+
+diff --git a/.bazelrc b/.bazelrc
+index 9cb0fc2..cb51219 100644
+--- a/.bazelrc
++++ b/.bazelrc
+@@ -40,3 +40,9 @@ build --test_env=LD_LIBRARY_PATH=/usr/cilium-cross-compat/lib
+ 
+ # use same env option for query as upstream is using for build
+ query --incompatible_merge_fixed_and_default_shell_env
++
++# Exclude QUIC/HTTP3 when building against envoy-openssl's bssl-compat layer.
++build:openssl --@envoy//bazel:http3=False
++build:openssl --define=boringssl=fips
++build:openssl --build_tag_filters=-nofips
++build:openssl --test_tag_filters=-nofips
+diff --git a/WORKSPACE b/WORKSPACE
+index ec76a38..62cf707 100644
+--- a/WORKSPACE
++++ b/WORKSPACE
+@@ -2,7 +2,7 @@ workspace(name = "cilium")
+ 
+ ENVOY_PROJECT = "envoyproxy"
+ 
+-ENVOY_REPO = "envoy"
++ENVOY_REPO = "envoy-openssl"
+ 
+ # Envoy GIT commit SHA of release
+ #
+@@ -13,7 +13,7 @@ ENVOY_REPO = "envoy"
+ # No other line in this file may have ENVOY_SHA followed by an equals sign!
+ #
+ # renovate: datasource=github-releases depName=envoyproxy/envoy digestVersion=v1.36.10
+-ENVOY_SHA = "053a8989382dd91542ecf0cef8f379b9cb761cdd"
++ENVOY_SHA = "6b87b3cb1e14398db7aa42f185ddee8f0065fbc9"
+ 
+ # // clang-format off: unexpected @bazel_tools reference, please indirect via a definition in //bazel
+ load("@bazel_tools//tools/build_defs/repo:git.bzl", "git_repository")
+@@ -43,9 +43,11 @@ git_repository(
+         "@//patches:0004-thread_local-reset-slot-in-worker-threads-first.patch",
+         "@//patches:0005-http-header-expose-attribute.patch",
+         "@//patches:0006-test-integration-Defer-fake-upstream-read-enable-un.patch",
++        "@//patches:0007-openssl-system-build.patch",
++        "@//patches:0008-tls-restore-server-default-min-tls12.patch",
+     ],
+     # // clang-format off: Envoy's format check: Only repository_locations.bzl may contains URL references
+-    remote = "https://github.com/envoyproxy/envoy.git",
++    remote = "https://github.com/envoyproxy/envoy-openssl.git",
+     # // clang-format on
+ )
+ 
+@@ -70,6 +72,13 @@ load("@envoy//bazel:repo.bzl", "envoy_repo")
+ 
+ envoy_repo()
+ 
++# Point bssl-compat at the rock's multiarch system OpenSSL in /usr.
++new_local_repository(
++    name = "openssl",
++    build_file = "//:openssl.BUILD",
++    path = "/usr",
++)
++
+ load("@envoy//bazel:repositories.bzl", "envoy_dependencies")
+ 
+ envoy_dependencies()
+diff --git a/envoy.bazelrc b/envoy.bazelrc
+index 7814226..13c188f 100644
+--- a/envoy.bazelrc
++++ b/envoy.bazelrc
+@@ -97,7 +97,7 @@ build:clang-common --incompatible_enable_cc_toolchain_resolution=false
+ 
+ # Clang with libc++ (default)
+ build:clang --config=clang-common
+-build:clang --config=libc++
++build:clang --config=libstdc++
+ 
+ build:arm64-clang --config=clang
+ 
+diff --git a/openssl.BUILD b/openssl.BUILD
+new file mode 100644
+index 0000000..2fa2ffa
+--- /dev/null
++++ b/openssl.BUILD
+@@ -0,0 +1,60 @@
++licenses(["notice"])  # Apache 2
++
++filegroup(
++    name = "libssl_so",
++    srcs = select({
++        "@platforms//cpu:aarch64": ["lib/aarch64-linux-gnu/libssl.so.3"],
++        "//conditions:default": ["lib/x86_64-linux-gnu/libssl.so.3"],
++    }),
++)
++
++filegroup(
++    name = "libcrypto_so",
++    srcs = select({
++        "@platforms//cpu:aarch64": ["lib/aarch64-linux-gnu/libcrypto.so.3"],
++        "//conditions:default": ["lib/x86_64-linux-gnu/libcrypto.so.3"],
++    }),
++)
++
++cc_library(
++    name = "openssl",
++    srcs = [
++        ":libcrypto_so",
++        ":libssl_so",
++    ],
++    hdrs = glob(["include/openssl/*.h"]) + select({
++        "@platforms//cpu:aarch64": glob(
++            ["include/aarch64-linux-gnu/openssl/*.h"],
++            allow_empty = True,
++        ),
++        "//conditions:default": glob(
++            ["include/x86_64-linux-gnu/openssl/*.h"],
++            allow_empty = True,
++        ),
++    }),
++    linkstatic = False,
++    visibility = ["//visibility:public"],
++)
++
++# Stage system shared libs into the layout ossl_dlopen expects under Bazel runfiles.
++genrule(
++    name = "create_openssl_lib_structure",
++    srcs = [
++        ":libcrypto_so",
++        ":libssl_so",
++    ],
++    outs = [
++        "openssl/lib/libcrypto.so.3",
++        "openssl/lib/libssl.so.3",
++    ],
++    cmd = "mkdir -p $$(dirname $(location openssl/lib/libssl.so.3)) && " +
++          "cp $(location :libssl_so) $(location openssl/lib/libssl.so.3) && " +
++          "cp $(location :libcrypto_so) $(location openssl/lib/libcrypto.so.3)",
++    visibility = ["//visibility:private"],
++)
++
++filegroup(
++    name = "libs",
++    srcs = [":create_openssl_lib_structure"],
++    visibility = ["//visibility:public"],
++)
+diff --git a/patches/0007-openssl-system-build.patch b/patches/0007-openssl-system-build.patch
+new file mode 100644
+index 0000000..a8f5f65
+--- /dev/null
++++ b/patches/0007-openssl-system-build.patch
+@@ -0,0 +1,57 @@
++diff --git a/bazel/dependency_imports.bzl b/bazel/dependency_imports.bzl
++index a1ce90b8..ebdccf25 100644
++--- a/bazel/dependency_imports.bzl
+++++ b/bazel/dependency_imports.bzl
++@@ -40,7 +40,7 @@ def envoy_dependency_imports(
++         buf_sha = BUF_SHA,
++         buf_version = BUF_VERSION):
++     compatibility_proxy_repo()
++-    rules_foreign_cc_dependencies()
+++    rules_foreign_cc_dependencies(register_default_tools = False, register_built_tools = False)
++     go_rules_dependencies()
++     go_register_toolchains(go_version)
++     if go_version != "host":
++diff --git a/bssl-compat/BUILD b/bssl-compat/BUILD
++index 9272e32f..ef3e2581 100644
++--- a/bssl-compat/BUILD
+++++ b/bssl-compat/BUILD
++@@ -16,9 +16,13 @@ cmake(
++     visibility = ["//visibility:private"],
++     generate_crosstool_file = False,
++     out_binaries = ["utests-bssl-compat"],
++-    build_args = [ "-j" ],
+++    build_args = ["-j8"],
++     deps = ["@openssl//:openssl"],
++-    cache_entries = {"OPENSSL_ROOT_DIR": "$$EXT_BUILD_DEPS/openssl"},
+++    cache_entries = {
+++        "Clang_DIR": "/usr/lib/llvm-18/lib/cmake/clang",
+++        "LLVM_DIR": "/usr/lib/llvm-18/lib/cmake/llvm",
+++        "OPENSSL_ROOT_DIR": "/usr",
+++    },
++     # Add the OpenSSL shared libraries as a *data* dependency, so they get
++     # propagated to dependant targets, and made available in their runfiles
++     # directory when they run, so libbssl-compat.a can dlopen() them.
++diff --git a/bssl-compat/CMakeLists.txt b/bssl-compat/CMakeLists.txt
++index 7b4fc8d3..149126a8 100644
++--- a/bssl-compat/CMakeLists.txt
+++++ b/bssl-compat/CMakeLists.txt
++@@ -19,12 +19,18 @@ include(cmake/boringssl.cmake)
++ include(cmake/openssl.cmake)
++ 
++ add_subdirectory(prefixer)
+++set(PREFIXER_SRC_PATHS --src-path "${OPENSSL_INCLUDE_DIR}")
+++if(EXISTS "${OPENSSL_INCLUDE_DIR}/${CMAKE_LIBRARY_ARCHITECTURE}/openssl")
+++  list(APPEND PREFIXER_SRC_PATHS --src-path "${OPENSSL_INCLUDE_DIR}/${CMAKE_LIBRARY_ARCHITECTURE}")
+++elseif(EXISTS "${OPENSSL_INCLUDE_DIR}/${CMAKE_SYSTEM_PROCESSOR}-linux-gnu/openssl")
+++  list(APPEND PREFIXER_SRC_PATHS --src-path "${OPENSSL_INCLUDE_DIR}/${CMAKE_SYSTEM_PROCESSOR}-linux-gnu")
+++endif()
++ add_custom_command(DEPENDS prefixer OpenSSL
++                    COMMENT "Prefixing OpenSSL files"
++                    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/source/ossl.c
++                           ${CMAKE_CURRENT_BINARY_DIR}/include/ossl.h
++                           ${CMAKE_CURRENT_BINARY_DIR}/include/ossl/openssl/err.h
++-                   COMMAND prefixer --src-path "${OPENSSL_INCLUDE_DIR}"
+++                   COMMAND prefixer ${PREFIXER_SRC_PATHS}
++                                     --src-incl "openssl/*.h"
++                                     --src-skip "openssl/asn1_mac.h"
++                                     --src-skip "openssl/opensslconf-*.h"
+diff --git a/patches/0008-tls-restore-server-default-min-tls12.patch b/patches/0008-tls-restore-server-default-min-tls12.patch
+new file mode 100644
+index 0000000..a8833fa
+--- /dev/null
++++ b/patches/0008-tls-restore-server-default-min-tls12.patch
+@@ -0,0 +1,13 @@
++diff --git a/source/common/tls/server_context_config_impl.cc b/source/common/tls/server_context_config_impl.cc
++index 1c2cce17..62f0ed32 100644
++--- a/source/common/tls/server_context_config_impl.cc
+++++ b/source/common/tls/server_context_config_impl.cc
++@@ -88,7 +88,7 @@ bool getStatelessSessionResumptionDisabled(
++ 
++ static const bool isFipsEnabled = ContextConfigImpl::getFipsEnabled();
++ 
++-const unsigned ServerContextConfigImpl::DEFAULT_MIN_VERSION = TLS1_VERSION;
+++const unsigned ServerContextConfigImpl::DEFAULT_MIN_VERSION = TLS1_2_VERSION;
++ 
++ const unsigned ServerContextConfigImpl::DEFAULT_MAX_VERSION = TLS1_3_VERSION;
++ 
+-- 
+2.43.0
+
