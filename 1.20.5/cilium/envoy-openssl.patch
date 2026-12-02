@@ -1,0 +1,160 @@
+From 1b761405e4c39010dc5a714d9072d6fa41416e7c Mon Sep 17 00:00:00 2001
+From: Canonical <containers@canonical.com>
+Date: Tue, 1 Dec 2026 17:45:42 +0100
+Subject: [PATCH] bazel: fix Envoy OpenSSL compat build with Ubuntu LLVM 18
+
+Signed-off-by: Canonical <containers@canonical.com>
+---
+ WORKSPACE                                    |   1 +
+ patches/0009-openssl-compat-local-llvm.patch | 127 +++++++++++++++++++
+ 2 files changed, 128 insertions(+)
+ create mode 100644 patches/0009-openssl-compat-local-llvm.patch
+
+diff --git a/WORKSPACE b/WORKSPACE
+index 9fe0b15..ec24a92 100644
+--- a/WORKSPACE
++++ b/WORKSPACE
+@@ -48,6 +48,7 @@ git_repository(
+         "@//patches:0006-config-add-grpc-mux-stream-event-callback.patch",
+         "@//patches:0007-network-Allow-write-filters-to-consume-data-after-e.patch",
+         "@//patches:0008-tcp_proxy-Allow-filters-to-wait-for-upstream-close.patch",
++        "@//patches:0009-openssl-compat-local-llvm.patch",
+     ],
+     # // clang-format off: Envoy's format check: Only repository_locations.bzl may contains URL references
+     remote = "https://github.com/envoyproxy/envoy.git",
+diff --git a/patches/0009-openssl-compat-local-llvm.patch b/patches/0009-openssl-compat-local-llvm.patch
+new file mode 100644
+index 0000000..d38a191
+--- /dev/null
++++ b/patches/0009-openssl-compat-local-llvm.patch
+@@ -0,0 +1,127 @@
++From 2c6a15078a5d99fd88ecb1eef63f2e726879e465 Mon Sep 17 00:00:00 2001
++From: Canonical <containers@canonical.com>
++Date: Tue, 1 Dec 2026 17:45:42 +0100
++Subject: [PATCH] compat/openssl: support Debian/Ubuntu local LLVM toolchain
++
++---
++ bazel/repo.bzl                       | 11 ++++++++++-
++ bazel/toolchains.bzl                 |  8 +++++---
++ compat/openssl/BUILD                 |  2 +-
++ compat/openssl/prefixer/prefixer.cpp |  7 +++++++
++ 4 files changed, 23 insertions(+), 5 deletions(-)
++
++diff --git a/bazel/repo.bzl b/bazel/repo.bzl
++index 8623f43..9b5bef3 100644
++--- a/bazel/repo.bzl
+++++ b/bazel/repo.bzl
++@@ -119,6 +119,14 @@ def _envoy_repo_impl(repository_ctx):
++             if entries.return_code == 0 and "libclang-cpp.so" in entries.stdout:
++                 llvm_lib_dir = directory
++                 break
+++    llvm_libllvm_name = ""
+++    if llvm_path and llvm_version_local:
+++        major = llvm_version_local.split(".")[0]
+++        major_minor = ".".join(llvm_version_local.split(".")[:2])
+++        for candidate in ["libLLVM.so." + major_minor, "libLLVM-" + major + ".so.1"]:
+++            if repository_ctx.path(llvm_path + "/" + llvm_lib_dir + "/" + candidate).exists:
+++                llvm_libllvm_name = candidate
+++                break
++ 
++     # By default, even when local toolchain is used, we still use the hermetic
++     # sysroot, when it's undesirable, you can set this environment variable to True
++@@ -143,9 +151,10 @@ def _envoy_repo_impl(repository_ctx):
++ LLVM_PATH = '%s'
++ LLVM_VERSION_LOCAL = '%s'
++ LLVM_LIB_DIR = '%s'
+++LLVM_LIBLLVM_NAME = '%s'
++ USE_LOCAL_SYSROOT = %s
++ USE_LIBSTDCPP = %s
++-""" % (llvm_path, llvm_version_local, llvm_lib_dir, local_sysroot, use_libstdcpp))
+++""" % (llvm_path, llvm_version_local, llvm_lib_dir, llvm_libllvm_name, local_sysroot, use_libstdcpp))
++     repository_ctx.file("version.bzl", "VERSION = '%s'\nAPI_VERSION = '%s'" % (version, api_version))
++     repository_ctx.file("path.bzl", "PATH = '%s'" % repo_version_path.dirname)
++     repository_ctx.file("envoy_repo.py", "PATH = '%s'\nVERSION = '%s'\nAPI_VERSION = '%s'" % (repo_version_path.dirname, version, api_version))
++diff --git a/bazel/toolchains.bzl b/bazel/toolchains.bzl
++index e16e94f..108b9fe 100644
++--- a/bazel/toolchains.bzl
+++++ b/bazel/toolchains.bzl
++@@ -1,4 +1,4 @@
++-load("@envoy_repo//:compiler.bzl", "LLVM_LIB_DIR", "LLVM_PATH", "LLVM_VERSION_LOCAL", "USE_LIBSTDCPP", "USE_LOCAL_SYSROOT")
+++load("@envoy_repo//:compiler.bzl", "LLVM_LIBLLVM_NAME", "LLVM_LIB_DIR", "LLVM_PATH", "LLVM_VERSION_LOCAL", "USE_LIBSTDCPP", "USE_LOCAL_SYSROOT")
++ load("@envoy_toolshed//repository:utils.bzl", "arch_alias")
++ load("@toolchains_llvm//toolchain:rules.bzl", "llvm_toolchain")
++ 
++@@ -12,14 +12,15 @@ LIBCLANG_CPP = "@llvm_toolchain_llvm//:" + _LLVM_LIB_PREFIX + "/libclang-cpp.so.
++ 
++ # On distro-packaged LLVM, libclang-cpp.so dynamically links against libLLVM.so
++ # (they're split). The hermetic LLVM bundles everything into libclang-cpp.so.
++-LIBLLVM = ("@llvm_toolchain_llvm//:" + _LLVM_LIB_PREFIX + "/libLLVM.so." + LLVM_MAJOR_MINOR) if LLVM_PATH else None
+++_LLVM_SO = LLVM_LIBLLVM_NAME if LLVM_LIBLLVM_NAME else ("libLLVM.so." + LLVM_MAJOR_MINOR)
+++LIBLLVM = ("@llvm_toolchain_llvm//:" + _LLVM_LIB_PREFIX + "/" + _LLVM_SO) if LLVM_PATH else None
++ 
++ _LLVM_LOCAL_BUILD = """\
++ package(default_visibility = ["//visibility:public"])
++ 
++ exports_files([
++     "{lib_dir}/libclang-cpp.so.{major_minor}",
++-    "{lib_dir}/libLLVM.so.{major_minor}",
+++    "{lib_dir}/{llvm_so}",
++     "lib/clang/{major}/include/fuzzer/FuzzedDataProvider.h",
++ ])
++ 
++@@ -58,6 +59,7 @@ def envoy_toolchains():
++             path = LLVM_PATH,
++             build_file_content = _LLVM_LOCAL_BUILD.format(
++                 lib_dir = LLVM_LIB_DIR,
+++                llvm_so = _LLVM_SO,
++                 major = LLVM_MAJOR,
++                 major_minor = LLVM_MAJOR_MINOR,
++             ),
++diff --git a/compat/openssl/BUILD b/compat/openssl/BUILD
++index ecded3f..41d2378 100644
++--- a/compat/openssl/BUILD
+++++ b/compat/openssl/BUILD
++@@ -184,7 +184,7 @@ genrule(
++             --src-incl "openssl/*.h" \
++             --src-skip "openssl/asn1_mac.h" \
++             --src-skip "openssl/opensslconf-*.h" \
++-            --include "$$CLANG_INCLUDE_DIR" \
+++            --resource-dir "$$(dirname "$$CLANG_INCLUDE_DIR")" \
++             --output $(RULEDIR) \
++             --prefix ossl 2>&1
++ 
++diff --git a/compat/openssl/prefixer/prefixer.cpp b/compat/openssl/prefixer/prefixer.cpp
++index 126dbff..13e8a64 100644
++--- a/compat/openssl/prefixer/prefixer.cpp
+++++ b/compat/openssl/prefixer/prefixer.cpp
++@@ -24,6 +24,7 @@ namespace opt {
++   static std::set<std::string>    srcincl;
++   static std::set<std::string>    srcskip;
++   static std::set<std::string>    includes;
+++  static std::string              resourceDir;
++   static std::filesystem::path    output  = std::filesystem::current_path();
++   static std::string              prefix  = "ossl";
++   static bool                     verbose = false;
++@@ -407,6 +408,9 @@ class CompilationDatabase : public clang::tooling::CompilationDatabase
++           "dummy",
++           std::string("-I") + opt::incdir().string(),
++       };
+++      if (!opt::resourceDir.empty()) {
+++        cmdline.push_back(std::string("-resource-dir=") + opt::resourceDir);
+++      }
++       for (const auto &inc : opt::includes) {
++         cmdline.push_back(std::string("-I") + inc);
++       }
++@@ -642,6 +646,9 @@ int main(int argc, const char **argv) {
++     else if ((arg == "--include") && ((++i < argc) || usage(-1))) {
++       opt::includes.insert(argv[i]);
++     }
+++    else if ((arg == "--resource-dir") && ((++i < argc) || usage(-1))) {
+++      opt::resourceDir = argv[i];
+++    }
++     else if ((arg == "--prefix") && ((++i < argc) || usage(-1))) {
++       opt::prefix = argv[i];
++     }
++-- 
++2.43.0
++
+-- 
+2.43.0
+
