@@ -35,6 +35,12 @@ capabilities:
 - **Certificate Handling**: Managing certificates via Secret Discovery Service (SDS) or Network Policy Discovery Service (NPDS)
 - **Cryptographic Processing**: TLS handshakes and certificate validation
 
+Starting with Cilium 1.18.17, 1.19.11, and 1.20.5, `cilium-envoy` is built with
+Envoy's OpenSSL compatibility layer (`--config=openssl`) against Ubuntu 22.04's
+system OpenSSL 3.0 libraries. At runtime, it dynamically loads the same Ubuntu
+Pro OpenSSL FIPS module (`openssl-fips-module-3`) that the Go components use.
+Older rock versions link BoringSSL statically.
+
 ## WireGuard and FIPS Compliance
 
 WireGuard is not FIPS-compliant due to its usage of non-certified cryptography algorithms
